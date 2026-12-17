@@ -181,11 +181,146 @@ jobs:
                       LAST_VERSION=$(echo "$VERSIONS_JSON" | jq -r '[.[] | select(.version_type=="alpha")] | sort_by(.date_published) | reverse | .[0].version_number // empty')
 
                       if [[ -n "$LAST_VERSION" ]]; then
-                        # version_number looks like 2.3.74-145f71c or 2.3.74-branch-145f71c[+lite]
-                        SHORT_SHA="${LAST_VERSION##*-}"
-                        SHORT_SHA="${SHORT_SHA%%+*}"
+                        # version_number looks like 2.3.74-145f71c, 2.3.74-branch-145f71c[+lite[-no_relocate]],
+                        # or (on merge/release/main/lightning) ...-b101
+                        # Returns: 0 (unique commit OID on stdout), 1 (no commit match), 2 (ambiguous commit prefix).
+                        resolve_commit_oid() {
+                          local prefix="$1"
+                          [[ "$prefix" =~ ^[0-9a-f]{7,40}$ ]] || return 1
+                          local matched=""
+                          local oid
+                          while IFS= read -r oid; do
+                            [[ -n "$oid" ]] || continue
+                            if [[ "$(git cat-file -t "$oid" 2>/dev/null || true)" == "commit" ]]; then
+                              if [[ -n "$matched" ]]; then
+                                return 2
+                              fi
+                              matched="$oid"
+                            fi
+                          done < <(git rev-parse --disambiguate="$prefix" 2>/dev/null || true)
+                          [[ -n "$matched" ]] || return 1
+                          printf '%s\n' "$matched"
+                        }
 
-                        if FULL_SHA=$(git rev-parse "$SHORT_SHA" 2>/dev/null); then
+                        # Returns: 0 (commit OID on stdout), 1 (tag absent), 2 (tag exists but does not peel to a commit).
+                        resolve_build_tag_commit() {
+                          local ref="refs/tags/build-number-$1"
+                          git show-ref --verify --quiet "$ref" 2>/dev/null || return 1
+                          local rname dtype doid otype oid
+                          while IFS=' ' read -r rname dtype doid otype oid; do
+                            [[ "$rname" == "$ref" ]] || continue
+                            if [[ "$dtype" == "commit" ]]; then
+                              printf '%s\n' "$doid"
+                              return 0
+                            elif [[ "$dtype" == "tag" && "$otype" == "commit" && -n "$oid" ]]; then
+                              printf '%s\n' "$oid"
+                              return 0
+                            else
+                              return 2
+                            fi
+                          done < <(git for-each-ref --format='%(refname) %(objecttype) %(objectname) %(*objecttype) %(*objectname)' "$ref" 2>/dev/null || true)
+                          return 2
+                        }
+
+                        FULL_SHA=""
+                        SHORT_SHA=""
+                        if [[ "$LAST_VERSION" =~ ^(.+-[0-9a-f]{7}(\+(lite|no_relocate|lite-no_relocate))?)-b$ ]]; then
+                          # Legacy dangling '-b' suffix (1 char, cannot be a 7-char commit SHA).
+                          CLEAN_VERSION="${BASH_REMATCH[1]%%+*}"
+                          SHORT_SHA="${CLEAN_VERSION##*-}"
+                          RC=0
+                          FULL_SHA=$(resolve_commit_oid "$SHORT_SHA") || RC=$?
+                          if (( RC == 2 )); then
+                            echo "::error::Modrinth version $LAST_VERSION has ambiguous commit prefix $SHORT_SHA. Refusing to guess changelog range."
+                            exit 1
+                          fi
+                        elif [[ "$LAST_VERSION" =~ ^(.+-[0-9a-f]{7}\+(lite|no_relocate|lite-no_relocate))-b([0-9]+)$ ]]; then
+                          # '+' modifiers only appear after the commit SHA, so '-b<N>' cannot be a commit SHA.
+                          CLEAN_VERSION="${BASH_REMATCH[1]%%+*}"
+                          SHORT_SHA="${CLEAN_VERSION##*-}"
+                          BUILD_NUM="${BASH_REMATCH[3]}"
+                          RC=0
+                          FULL_SHA=$(resolve_commit_oid "$SHORT_SHA") || RC=$?
+                          if (( RC == 2 )); then
+                            echo "::error::Modrinth version $LAST_VERSION has ambiguous commit prefix $SHORT_SHA. Refusing to guess changelog range."
+                            exit 1
+                          fi
+                          TAG_RC=0
+                          TAG_FULL=$(resolve_build_tag_commit "$BUILD_NUM") || TAG_RC=$?
+                          if (( TAG_RC == 2 )); then
+                            echo "::error::Git tag build-number-${BUILD_NUM} does not peel to a commit. Refusing to guess changelog range."
+                            exit 1
+                          fi
+                          if [[ -n "$TAG_FULL" && -n "$FULL_SHA" && "$TAG_FULL" != "$FULL_SHA" ]]; then
+                            echo "::error::Modrinth version $LAST_VERSION disagrees with git tag build-number-${BUILD_NUM} ($TAG_FULL vs $FULL_SHA). Refusing to guess changelog range."
+                            exit 1
+                          fi
+                        elif [[ "$LAST_VERSION" =~ ^([0-9]+(\.[0-9]+)*(-([Mm][Ee][Rr][Gg][Ee]|[Rr][Ee][Ll][Ee][Aa][Ss][Ee]|[Mm][Aa][Ii][Nn]|[Ll][Ii][Gg][Hh][Tt][Nn][Ii][Nn][Gg]))?-[0-9a-f]{7})-b([0-9]+)$ ]]; then
+                          STRIPPED_SHA="${BASH_REMATCH[1]##*-}"
+                          BUILD_NUM="${BASH_REMATCH[5]}"
+                          UNSTRIPPED_SHA="b${BUILD_NUM}"
+                          STRIPPED_RC=0
+                          STRIPPED_FULL=$(resolve_commit_oid "$STRIPPED_SHA") || STRIPPED_RC=$?
+                          if (( STRIPPED_RC == 2 )); then
+                            echo "::error::Modrinth version $LAST_VERSION has ambiguous commit prefix $STRIPPED_SHA. Refusing to guess changelog range."
+                            exit 1
+                          fi
+                          TAG_RC=0
+                          TAG_FULL=$(resolve_build_tag_commit "$BUILD_NUM") || TAG_RC=$?
+                          if (( TAG_RC == 2 )); then
+                            echo "::error::Git tag build-number-${BUILD_NUM} does not peel to a commit. Refusing to guess changelog range."
+                            exit 1
+                          fi
+                          SHORT_SHA="$STRIPPED_SHA"
+
+                          if (( ${#UNSTRIPPED_SHA} < 7 )); then
+                            # 1-5 digit build numbers ('b1'..'b99999') cannot be a 7-char commit SHA.
+                            if [[ -n "$TAG_FULL" && -n "$STRIPPED_FULL" && "$TAG_FULL" != "$STRIPPED_FULL" ]]; then
+                              echo "::error::Modrinth version $LAST_VERSION disagrees with git tag build-number-${BUILD_NUM} ($TAG_FULL vs $STRIPPED_FULL). Refusing to guess changelog range."
+                              exit 1
+                            fi
+                            FULL_SHA="$STRIPPED_FULL"
+                          else
+                            # 6+ digit '-b<N>' could be either a build number or a 7+ char hex commit SHA.
+                            UNSTRIPPED_RC=0
+                            UNSTRIPPED_FULL=$(resolve_commit_oid "$UNSTRIPPED_SHA") || UNSTRIPPED_RC=$?
+                            if (( UNSTRIPPED_RC == 2 )); then
+                              echo "::error::Modrinth version $LAST_VERSION has ambiguous commit prefix $UNSTRIPPED_SHA. Refusing to guess changelog range."
+                              exit 1
+                            fi
+                            NUMBERED_CONFIRMED=false
+                            if [[ -n "$TAG_FULL" && -n "$STRIPPED_FULL" && "$TAG_FULL" == "$STRIPPED_FULL" ]]; then
+                              NUMBERED_CONFIRMED=true
+                            fi
+
+                            if [[ "$NUMBERED_CONFIRMED" == "true" && -n "$UNSTRIPPED_FULL" && "$TAG_FULL" != "$UNSTRIPPED_FULL" ]]; then
+                              echo "::error::Modrinth returned ambiguous version $LAST_VERSION matching both build-number-${BUILD_NUM} ($TAG_FULL) and commit $UNSTRIPPED_SHA ($UNSTRIPPED_FULL). Refusing to guess changelog range."
+                              exit 1
+                            elif [[ "$NUMBERED_CONFIRMED" == "true" ]]; then
+                              FULL_SHA="$STRIPPED_FULL"
+                            elif [[ -n "$STRIPPED_FULL" && -n "$UNSTRIPPED_FULL" && "$STRIPPED_FULL" != "$UNSTRIPPED_FULL" ]]; then
+                              echo "::error::Modrinth returned ambiguous version $LAST_VERSION matching both $STRIPPED_SHA ($STRIPPED_FULL) and $UNSTRIPPED_SHA ($UNSTRIPPED_FULL). Refusing to guess changelog range."
+                              exit 1
+                            elif [[ -n "$STRIPPED_FULL" && -z "$UNSTRIPPED_FULL" ]]; then
+                              echo "::error::Modrinth version $LAST_VERSION cannot distinguish missing commit $UNSTRIPPED_SHA from unverified build number ${BUILD_NUM} (tag build-number-${BUILD_NUM} not found). Refusing to guess changelog range."
+                              exit 1
+                            elif [[ -n "$UNSTRIPPED_FULL" ]]; then
+                              FULL_SHA="$UNSTRIPPED_FULL"
+                              SHORT_SHA="$UNSTRIPPED_SHA"
+                            fi
+                          fi
+                        else
+                          CLEAN_VERSION="${LAST_VERSION%%+*}"
+                          SHORT_SHA="${CLEAN_VERSION##*-}"
+                          RC=0
+                          FULL_SHA=$(resolve_commit_oid "$SHORT_SHA") || RC=$?
+                          if (( RC == 2 )); then
+                            echo "::error::Modrinth version $LAST_VERSION has ambiguous commit prefix $SHORT_SHA. Refusing to guess changelog range."
+                            exit 1
+                          fi
+                        fi
+
+                        if [[ -n "$FULL_SHA" ]]; then
                           RANGE="${FULL_SHA}..HEAD"
                           SOURCE="modrinth ($LAST_VERSION)"
                         else
@@ -254,8 +389,21 @@ jobs:
                     echo "EOF"
                   } >> "$GITHUB_OUTPUT"
 
+            - name: Check build number eligibility
+              if: ${{ inputs.publish-artifacts == true && env.MODRINTH_ID != '' && env.MODRINTH_TOKEN != '' }}
+              id: buildnumber_check
+              run: |
+                  case "${GITHUB_REF_NAME}" in
+                    merge|release|main|lightning)
+                      echo "eligible=true" >> "$GITHUB_OUTPUT"
+                      ;;
+                    *)
+                      echo "eligible=false" >> "$GITHUB_OUTPUT"
+                      ;;
+                  esac
+
             - name: Generate build number
-              if: contains(fromJSON('["merge","release","main","lightning"]'), github.ref_name) && inputs.publish-artifacts == true && env.MODRINTH_ID != '' && env.MODRINTH_TOKEN != ''
+              if: ${{ steps.buildnumber_check.outputs.eligible == 'true' }}
               id: buildnumber
               uses: onyxmueller/build-tag-number@v1
               with:
@@ -273,8 +421,8 @@ jobs:
                   modrinth-featured: ${{ inputs.is-release-build }} # Only feature release builds
 
                   files: bukkit/build/libs/grimac-bukkit-${{ env.BUILD_VERSION }}.jar
-                  name: LightningGrim Anticheat (Bukkit) ${{ env.BUILD_VERSION }}-b${{ steps.buildnumber.outputs.build_number }}
-                  version: ${{ env.BUILD_VERSION }}-b${{ steps.buildnumber.outputs.build_number }}
+                  name: LightningGrim Anticheat (Bukkit) ${{ env.BUILD_VERSION }}${{ steps.buildnumber.outputs.build_number && format('-b{0}', steps.buildnumber.outputs.build_number) || '' }}
+                  version: ${{ env.BUILD_VERSION }}${{ steps.buildnumber.outputs.build_number && format('-b{0}', steps.buildnumber.outputs.build_number) || '' }}
                   version-type: ${{ inputs.release-version-type }}
                   changelog: ${{ steps.changelog.outputs.notes }}
                   loaders: |
@@ -283,7 +431,7 @@ jobs:
                     paper
                     folia
                     purpur
-                  game-versions: '>=1.7 <=26.3'
+                  game-versions: '>=1.7 <=26.4.1'
 
             - name: Publish Fabric to Modrinth
               if: ${{ inputs.publish-artifacts == true && env.MODRINTH_ID != '' && env.MODRINTH_TOKEN != '' }}
@@ -294,15 +442,15 @@ jobs:
                   modrinth-featured: ${{ inputs.is-release-build }} # Only feature release builds
 
                   files: fabric/build/libs/grimac-fabric-${{ env.BUILD_VERSION }}.jar
-                  name: LightningGrim Anticheat (Fabric) ${{ env.BUILD_VERSION }}-b${{ steps.buildnumber.outputs.build_number }}
-                  version: ${{ env.BUILD_VERSION }}-b${{ steps.buildnumber.outputs.build_number }}
+                  name: LightningGrim Anticheat (Fabric) ${{ env.BUILD_VERSION }}${{ steps.buildnumber.outputs.build_number && format('-b{0}', steps.buildnumber.outputs.build_number) || '' }}
+                  version: ${{ env.BUILD_VERSION }}${{ steps.buildnumber.outputs.build_number && format('-b{0}', steps.buildnumber.outputs.build_number) || '' }}
                   version-type: ${{ inputs.release-version-type }}
                   changelog: ${{ steps.changelog.outputs.notes }}
                   loaders: |
                       fabric
                   # Union of both shipped variants. Keep in sync with fabric.mod.json depends.minecraft.
                   game-versions: |
-                      >=1.16.1 <=26.3
+                      >=1.16.1 <=26.4.1
                   dependencies: 'fabric-api'
 
             - name: Publish to API
