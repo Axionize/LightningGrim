@@ -162,6 +162,11 @@ public class WorldRayTrace {
 
     @Nullable
     public static HitData getNearestHitResult(GrimPlayer player, PacketEntity targetEntity, Vector3dm eyePos, Vector3dm lookVec) {
+        return getNearestHitResult(player, targetEntity, null, eyePos, lookVec);
+    }
+
+    @Nullable
+    public static HitData getNearestHitResult(GrimPlayer player, PacketEntity targetEntity, @Nullable SimpleCollisionBox targetBoxOverride, Vector3dm eyePos, Vector3dm lookVec) {
 
         double maxAttackDistance = player.compensatedEntities.self.getAttributeValue(Attributes.ENTITY_INTERACTION_RANGE);
         double maxBlockDistance = player.compensatedEntities.self.getAttributeValue(Attributes.BLOCK_INTERACTION_RANGE);
@@ -173,7 +178,7 @@ public class WorldRayTrace {
         Vector3d endPos = new Vector3d(endVec.getX(), endVec.getY(), endVec.getZ());
 
         // Get block hit
-        BlockHitData blockHitData = getTraverseResult(player, null, startingPos, startingVec, trace, endPos, false, true, maxBlockDistance, true);
+        BlockHitData blockHitData = getTraverseResult(player, startingPos, startingVec, trace, endPos, false, true, maxBlockDistance, true);
         Vector3dm closestHitVec = null;
         PacketEntity closestEntity = null;
         double closestDistanceSquared = blockHitData != null ? blockHitData.getBlockHitLocation().distanceSquared(startingVec) : maxAttackDistance * maxAttackDistance;
@@ -184,7 +189,9 @@ public class WorldRayTrace {
             // Yes, this is vanilla and not uncertainty.  All reach checks have this or they are wrong.
 
             if (entity.equals(targetEntity)) {
-                box = entity.getPossibleCollisionBoxes();
+                // When the caller has a hitbox snapshot from the attack packet, raytrace against that
+                // box: the entity may already have moved/teleported on a transaction ack since then.
+                box = targetBoxOverride != null ? targetBoxOverride.copy() : entity.getPossibleCollisionBoxes();
                 box.expand(player.checkManager.get(Reach.class).threshold);
                 // This is better than adding to the reach, as 0.03 can cause a player to miss their target
                 // Adds some more than 0.03 uncertainty in some cases, but a good trade off for simplicity
@@ -235,6 +242,13 @@ public class WorldRayTrace {
     public static @NotNull Pair<@NotNull Double, @NotNull HitData> didRayTraceHit(GrimPlayer player, PacketEntity targetEntity,
                                                                                    List<Pair<Vector3dm, Double>> possibleLookVecsAndEyeHeights,
                                                                                    double x, double y, double z) {
+        return didRayTraceHit(player, targetEntity, null, possibleLookVecsAndEyeHeights, x, y, z);
+    }
+
+    public static @NotNull Pair<@NotNull Double, @NotNull HitData> didRayTraceHit(GrimPlayer player, PacketEntity targetEntity,
+                                                                                   @Nullable SimpleCollisionBox targetBoxOverride,
+                                                                                   List<Pair<Vector3dm, Double>> possibleLookVecsAndEyeHeights,
+                                                                                   double x, double y, double z) {
         HitData firstObstruction = null;
         double firstObstructionDistanceSq = 0;
 
@@ -245,7 +259,7 @@ public class WorldRayTrace {
 
             Vector3dm eyes = new Vector3dm(x, y + eye, z);
             // this function is completely 0.03 aware
-            final HitData hitResult = WorldRayTrace.getNearestHitResult(player, targetEntity, eyes, lookVec);
+            final HitData hitResult = WorldRayTrace.getNearestHitResult(player, targetEntity, targetBoxOverride, eyes, lookVec);
 
             // If we hit the target entity, it's a valid hit
             if (hitResult instanceof EntityHitData && ((EntityHitData) hitResult).getEntity().equals(targetEntity)) {
@@ -268,10 +282,13 @@ public class WorldRayTrace {
     // 1. We have a target block. Shrink everything by movementThreshold except expand target block (we are checking to see if it matches the target block)
     // 2. We do not have a target block. Shrink everything by movementThreshold()
     // 3. Do not expand or shrink everything, we do not expect 0.03/0.002 or we legacy example where we want to keep old behaviour
-    private static BlockHitData getTraverseResult(GrimPlayer player, @Nullable StateType heldItem, Vector3d startingPos, Vector3dm startingVec, Ray trace, Vector3d endPos, boolean sourcesHaveHitbox, boolean checkInside, double knownDistance, boolean shrinkBlocks) {
+    private static BlockHitData getTraverseResult(GrimPlayer player, Vector3d startingPos, Vector3dm startingVec, Ray trace, Vector3d endPos, boolean sourcesHaveHitbox, boolean checkInside, double knownDistance, boolean shrinkBlocks) {
         return traverseBlocks(player, startingPos, endPos, (block, x, y, z) -> {
-            // even though sometimes we are raytracing against a block that is the target block, we pass false to this function because it only applies a change for brewing stands in 1.8
-            CollisionBox data = HitboxData.getBlockHitbox(player, heldItem, player.getClientVersion(), block, false, x, y, z);
+            // Vanilla clips entity attacks against Block.COLLIDER (collision shapes). HitboxData
+            // holds the outline/selection shape, which includes plants (short grass, tall grass,
+            // flowers, ...) that have no collision at all. Using the selection shape made
+            // WallHit/EntityPierce treat plants as obstructions and false flag hits through them.
+            CollisionBox data = CollisionData.getData(block.getType()).getMovementCollisionBox(player, player.getClientVersion(), block, x, y, z);
             SimpleCollisionBox[] boxes = new SimpleCollisionBox[ComplexCollisionBox.DEFAULT_MAX_COLLISION_BOX_SIZE];
             int size = data.downCast(boxes);
 

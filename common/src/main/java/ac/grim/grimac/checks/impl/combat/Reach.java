@@ -205,9 +205,13 @@ public class Reach extends Check implements PacketCheck, PacketReceiveListener {
 
         boolean tooManyAttacks = playerAttackQueue.size() > 10;
         if (!tooManyAttacks) {
+            // Snapshot the target hitbox as the client saw it when it sent the attack.
+            // The check runs on the next movement packet, by which point a transaction ack
+            // may already have applied an entity movement/teleport the client never saw.
             playerAttackQueue.put(entityId, new InteractionData(
                     player.x, player.y, player.z,
-                    hasRange, maxReach, hitboxMargin, attackRangeMovement
+                    hasRange, maxReach, hitboxMargin, attackRangeMovement,
+                    getTargetBox(entity).copy()
             )); // Queue for next tick for very precise check
         }
 
@@ -238,7 +242,7 @@ public class Reach extends Check implements PacketCheck, PacketReceiveListener {
 
         // Filter out what we assume to be cheats
         if (cancelBuffer != 0) {
-            CheckResult result = checkReach(reachEntity, player.x, player.y, player.z, hasAttackRange, itemMaxReach, itemHitboxMargin, null, true);
+            CheckResult result = checkReach(reachEntity, player.x, player.y, player.z, hasAttackRange, itemMaxReach, itemHitboxMargin, null, null, true);
             return result.isFlag();
         } else {
             SimpleCollisionBox targetBox = getTargetBox(reachEntity);
@@ -254,7 +258,7 @@ public class Reach extends Check implements PacketCheck, PacketReceiveListener {
             if (reachEntity == null) continue;
 
             InteractionData interactionData = attack.getValue();
-            CheckResult result = checkReach(reachEntity, interactionData.x, interactionData.y, interactionData.z, interactionData.hasAttackRange, interactionData.maxReach, interactionData.hitboxMargin, interactionData.attackRangeMovement, false);
+            CheckResult result = checkReach(reachEntity, interactionData.x, interactionData.y, interactionData.z, interactionData.hasAttackRange, interactionData.maxReach, interactionData.hitboxMargin, interactionData.attackRangeMovement, interactionData.targetBox, false);
             switch (result.type()) {
                 case REACH -> {
                     flag(
@@ -292,8 +296,11 @@ public class Reach extends Check implements PacketCheck, PacketReceiveListener {
     }
 
     @NotNull
-    private CheckResult checkReach(PacketEntity reachEntity, double x, double y, double z, boolean hasAttackRange, float itemMaxReach, float itemHitboxMargin, Vector3dm attackRangeMovement, boolean isPrediction) {
-        SimpleCollisionBox targetBox = getTargetBox(reachEntity);
+    private CheckResult checkReach(PacketEntity reachEntity, double x, double y, double z, boolean hasAttackRange, float itemMaxReach, float itemHitboxMargin, Vector3dm attackRangeMovement, @Nullable SimpleCollisionBox targetBoxSnapshot, boolean isPrediction) {
+        // Use the hitbox the client aimed at when the attack packet was sent. Without this,
+        // a transaction ack processed between the attack and the next movement packet can move
+        // the entity (e.g. an enderman teleporting on damage) and make a legitimate hit miss.
+        SimpleCollisionBox targetBox = targetBoxSnapshot != null ? targetBoxSnapshot.copy() : getTargetBox(reachEntity);
 
         double movementAllowance = attackRangeMovement == null ? 0 : getAttackRangeMovementAllowance(attackRangeMovement);
         double maxReach = applyReachModifiers(targetBox, hasAttackRange, itemMaxReach, itemHitboxMargin, !player.packetStateData.didLastLastMovementIncludePosition) + movementAllowance;
@@ -335,7 +342,7 @@ public class Reach extends Check implements PacketCheck, PacketReceiveListener {
         if (minDistance <= distance - extraSearchDistance && !player.compensatedWorld.isNearHardEntity(player.boundingBox.copy().expand(4))) {
             // we can optimize didRayTraceHit more to only rayTrace up to the maximize distance of all rays that hit to the target...
             // I'm too lazy to do that and we don't need to optimize that much yet so...
-            final @Nullable Pair<Double, HitData> hitResult = WorldRayTrace.didRayTraceHit(player, reachEntity, lookVecsAndEyeHeights, x, y, z);
+            final @Nullable Pair<Double, HitData> hitResult = WorldRayTrace.didRayTraceHit(player, reachEntity, targetBoxSnapshot, lookVecsAndEyeHeights, x, y, z);
             HitData hitData = hitResult.second();
             // If the returned hit result was NOT the target entity we flag the check
             if (hitData instanceof EntityHitData &&
@@ -525,5 +532,6 @@ public class Reach extends Check implements PacketCheck, PacketReceiveListener {
     }
 
     private record InteractionData(double x, double y, double z, boolean hasAttackRange,
-                                   float maxReach, float hitboxMargin, Vector3dm attackRangeMovement) {}
+                                   float maxReach, float hitboxMargin, Vector3dm attackRangeMovement,
+                                   SimpleCollisionBox targetBox) {}
 }
